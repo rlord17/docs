@@ -1,0 +1,113 @@
+To run WhisperX with FFmpeg and PyTorch using Docker Compose, you can either use a pre-built REST API image or build a custom container that locks in compatible versions of CUDA, PyTorch, and FFmpeg (avoiding libtorchcodec / FFmpeg version mismatch errors).
+
+1. Pre-Built ASR Service (docker-compose.yml)
+
+If you want an immediate REST API endpoint (for example, to call from a client or Java app on port 9000) with whisperx, torch, ffmpeg, and speaker diarization ready out of the box, use onerahmet/openai-whisper-asr-webservice:
+yaml
+services:
+  whisperx-asr:
+    image: onerahmet/openai-whisper-asr-webservice:latest-gpu
+    container_name: whisperx-asr
+    ports:
+      - "9000:9000"
+    environment:
+      - ASR_ENGINE=whisperx
+      - ASR_MODEL=large-v3
+      - ASR_DEVICE=cuda
+      - ASR_COMPUTE_TYPE=float16
+      - HF_TOKEN=${HF_TOKEN} # Required if using speaker diarization (diarize=true)
+    volumes:
+      - whisperx_cache:/root/.cache
+      - ./audio:/app/audio
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  whisperx_cache:
+Use code with caution.
+(Note: For a CPU-only host, swap the image tag to :latest, set ASR_DEVICE=cpu and ASR_COMPUTE_TYPE=int8, and remove the deploy GPU block. For alternative pre-built setups with Ray Serve and async jobs, see murtaza-nasir/whisperx-asr-service and its docker-compose.yml.)
+
+2. Custom Dockerfile + docker-compose.yml (Exact FFmpeg & Torch Control)
+
+If you are building your own image or running CLI/custom Python scripts and want to guarantee FFmpeg 6 (WhisperX supports FFmpeg 4–7; newer Ubuntu/Debian images or torchcodec can break on mismatched shared libraries) alongside CUDA PyTorch:
+
+Dockerfile
+
+dockerfile
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+
+# Ubuntu 24.04 installs FFmpeg 6.x natively, which is compatible with WhisperX and torchaudio
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ffmpeg \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Install PyTorch with CUDA support first, then WhisperX
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir torch torchaudio --index-url https://pytorch.org && \
+    pip install --no-cache-dir whisperx
+
+WORKDIR /app
+Use code with caution.
+
+docker-compose.yml
+
+yaml
+services:
+  whisperx:
+    build: .
+    container_name: whisperx
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+    volumes:
+      - whisperx_cache:/root/.cache
+      - ./data:/app/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    # Keep container alive for CLI exec, or replace with your FastAPI/Uvicorn entrypoint
+    command: tail -f /dev/null
+
+volumes:
+  whisperx_cache:
+Use code with caution.
+
+Quick Start & Verification
+
+1. Set your Hugging Face token (if using pyannote diarization) in a .env file next to docker-compose.yml:env
+HF_TOKEN=hf_your_token_here
+Use code with caution.
+2. Start the container:bash
+docker compose up -d --build
+Use code with caution.
+3. Verify FFmpeg and PyTorch CUDA inside the container:bash
+docker exec -it whisperx bash -c "ffmpeg -version | head -n 1 && python3 -c 'import torch; print(torch.__version__, torch.cuda.is_available())'"
+Use code with caution.
+(If you're exploring FFmpeg's native Whisper filter or troubleshooting audio chunking/hallucinations, this Hacker News FFmpeg 8.0 Whisper thread also covers useful workflow trade-offs.)
+
+Setup Approach	Best For	FFmpeg & Torch Management	API Ready?
+openai-whisper-asr-webservice	Immediate HTTP/REST transcription (srt, json, vtt) from external apps	Pre-packaged inside image	Yes (Port 9000)
+Custom Dockerfile (Ubuntu 24.04)	Avoiding libtorchcodec / FFmpeg version conflicts or running custom Python	Explicitly pinned (FFmpeg 6 + cu128 Torch)	Requires adding FastAPI/Uvicorn
+
+If you'd like me to tailor the configuration, let me know:
+• Whether you are running on NVIDIA GPU or CPU-only
+• If you want a REST API endpoint (e.g., FastAPI) included in the custom Dockerfile
+• Any specific output format or workflow (such as .srt subtitles or speaker diarization)
